@@ -1,13 +1,18 @@
-// Knight-NNUE 3.0 — High-NPS Native C++20 UCI Chess Engine
-// Upgrades over 2.0:
-//   - Mailbox[64] O(1) piece lookup + Incremental Zobrist hashing
-//   - Pseudo-legal movegen + capture-only qsearch + lazy legality checking
-//   - Lazy NNUE accumulator updates (skipped on pruned / TT-cutoff nodes)
-//   - ARM NEON vectorized int16 accumulate & SCReLU dot product (fallback scalar)
-//   - Depth+age TT replacement with cached staticEval
-//   - Stronger pruning & ordering: RFP(d<=7), Razoring, NMP(eval-scaled), LMP,
-//     Futility(d<=5), SEE pruning (qsearch & main), History gravity+malus,
-//     Countermove heuristic, history-adjusted LMR, Aspiration, IIR, Mate-dist pruning.
+// Knight-NNUE 4.0 — High-Selectivity Native C++20 UCI Chess Engine
+// Upgrades over 3.0 (all A/B-testable against v3.0 baseline):
+//   P0 Correctness:
+//     - Strict NNUE loading (never silently falls back to material)
+//     - Exact repetition check (prior history excludes current root)
+//     - Hard MAX_PLY guard before all PV / accumulator indexing
+//     - givesChk check BEFORE LMP & Futility pruning
+//     - Deeper qsearch (qd=10)
+//   P1/P2 Speed & Search Selectivity:
+//     - Truly lazy NNUE accumulator (skipped on TT/mate/etc. cutoffs)
+//     - Finny tables (king-bucket+mirror accumulator diff cache)
+//     - Correction History (Pawn key + Non-Pawn keys)
+//     - Continuation History (1-ply & 2-ply) + Capture History
+//     - Singular Extensions (+1 / +2 double / Multi-Cut / -1 negative)
+//     - ARM NEON SIMD int16 accumulate & SCReLU dot product
 
 #include <algorithm>
 #include <chrono>
@@ -64,6 +69,8 @@ struct Pos {
     U64 b[12]{};
     U64 occ_c[2]{};
     U64 key = 0;
+    U64 pawn_key = 0;
+    U64 nonpawn_key[2]{};
     int8_t mb[64];
     int turn = 0;   // 0=W, 1=B
     int castle = 0; // 1=K,2=Q,4=k,8=q
@@ -110,7 +117,6 @@ static void init_tables() {
     }
 }
 
-static inline int piece_at(const Pos& p, int s) { return p.mb[s]; }
 static inline U64 ray_atk(int s, U64 o, int start, int end) {
     U64 a = 0;
     for (int d = start; d < end; d++) {
@@ -175,14 +181,24 @@ static int parse_uci_mv(const std::string& s) {
     return mk_mv(a, b, pr);
 }
 
-static inline U64 compute_key(const Pos& p) {
-    U64 h = 0;
+static inline void toggle_corr_keys(Pos& q, int pc, int sq) {
+    U64 zk = g_z_piece[pc][sq];
+    q.key ^= zk;
+    int pt = pc % 6;
+    if (pt == 0) q.pawn_key ^= zk;
+    else q.nonpawn_key[pc / 6] ^= zk;
+}
+
+static inline void compute_keys(Pos& p) {
+    p.key = 0;
+    p.pawn_key = 0;
+    p.nonpawn_key[0] = 0;
+    p.nonpawn_key[1] = 0;
     for (int s = 0; s < 64; s++)
-        if (p.mb[s] >= 0) h ^= g_z_piece[p.mb[s]][s];
-    h ^= g_z_castle[p.castle];
-    h ^= g_z_ep[p.ep >= 0 ? (p.ep & 7) : 8];
-    if (p.turn) h ^= g_z_turn;
-    return h;
+        if (p.mb[s] >= 0) toggle_corr_keys(p, p.mb[s], s);
+    p.key ^= g_z_castle[p.castle];
+    p.key ^= g_z_ep[p.ep >= 0 ? (p.ep & 7) : 8];
+    if (p.turn) p.key ^= g_z_turn;
 }
 
 static inline void play_move(const Pos& p, Pos& q, int m) {
@@ -201,7 +217,7 @@ static inline void play_move(const Pos& p, Pos& q, int m) {
     if (v >= 0) {
         q.b[v] ^= mb;
         q.occ_c[1 - c] ^= mb;
-        q.key ^= g_z_piece[v][b];
+        toggle_corr_keys(q, v, b);
     }
 
     int placed = pr ? (base + pr) : k;
@@ -210,7 +226,8 @@ static inline void play_move(const Pos& p, Pos& q, int m) {
     q.occ_c[c] ^= (ma | mb);
     q.mb[a] = -1;
     q.mb[b] = int8_t(placed);
-    q.key ^= g_z_piece[k][a] ^ g_z_piece[placed][b];
+    toggle_corr_keys(q, k, a);
+    toggle_corr_keys(q, placed, b);
 
     if (k % 6 == 0) {
         if (b == ep && v < 0 && (a & 7) != (b & 7)) {
@@ -220,7 +237,7 @@ static inline void play_move(const Pos& p, Pos& q, int m) {
             q.b[epP] ^= mep;
             q.occ_c[1 - c] ^= mep;
             q.mb[epSq] = -1;
-            q.key ^= g_z_piece[epP][epSq];
+            toggle_corr_keys(q, epP, epSq);
         } else if (iabs(b - a) == 16) {
             q.ep = (a + b) >> 1;
         }
@@ -233,7 +250,8 @@ static inline void play_move(const Pos& p, Pos& q, int m) {
         q.occ_c[c] ^= (mrf | mrt);
         q.mb[rf] = -1;
         q.mb[rt] = int8_t(rk);
-        q.key ^= g_z_piece[rk][rf] ^ g_z_piece[rk][rt];
+        toggle_corr_keys(q, rk, rf);
+        toggle_corr_keys(q, rk, rt);
     }
 
     q.castle &= CASTLE_MASK[a] & CASTLE_MASK[b];
@@ -272,7 +290,6 @@ static int gen_pseudo(const Pos& p, int* out, bool capsOnly) {
     U64 own = p.occ_c[c], enemy = p.occ_c[1 - c], o = own | enemy;
     U64 targetMask = capsOnly ? enemy : ~own;
 
-    // Pawns
     U64 pawns = p.b[k];
     int step = c ? -8 : 8;
     int promoRank = c ? 0 : 7;
@@ -295,35 +312,30 @@ static int gen_pseudo(const Pos& p, int* out, bool capsOnly) {
         }
     }
 
-    // Knights
     U64 bb = p.b[k + 1];
     while (bb) {
         int s = pop_lsb(bb);
         U64 a = g_knight[s] & targetMask;
         while (a) out[n++] = mk_mv(s, pop_lsb(a));
     }
-    // Bishops
     bb = p.b[k + 2];
     while (bb) {
         int s = pop_lsb(bb);
         U64 a = ray_atk(s, o, 4, 8) & targetMask;
         while (a) out[n++] = mk_mv(s, pop_lsb(a));
     }
-    // Rooks
     bb = p.b[k + 3];
     while (bb) {
         int s = pop_lsb(bb);
         U64 a = ray_atk(s, o, 0, 4) & targetMask;
         while (a) out[n++] = mk_mv(s, pop_lsb(a));
     }
-    // Queens
     bb = p.b[k + 4];
     while (bb) {
         int s = pop_lsb(bb);
         U64 a = ray_atk(s, o, 0, 8) & targetMask;
         while (a) out[n++] = mk_mv(s, pop_lsb(a));
     }
-    // King
     bb = p.b[k + 5];
     if (bb) {
         int s = __builtin_ctzll(bb);
@@ -354,7 +366,6 @@ static int gen_legal(const Pos& p, int* out) {
     return n;
 }
 
-// Static Exchange Evaluation (SEE >= threshold)
 static bool see_ge(const Pos& p, int m, int threshold) {
     int from = mv_from(m), to = mv_to(m);
     int attacker = p.mb[from];
@@ -380,7 +391,6 @@ static bool see_ge(const Pos& p, int m, int threshold) {
     while (true) {
         U64 mine = atk & p.occ_c[side];
         if (!mine) break;
-        // Find least valuable attacker
         int pt = 0;
         U64 bb = 0;
         for (; pt < 6; pt++) {
@@ -398,7 +408,6 @@ static bool see_ge(const Pos& p, int m, int threshold) {
         res ^= 1;
         swap = MAT_VAL[pt] - swap;
         if (swap < 0) {
-            // King capture guard
             if (pt == 5 && (atk & p.occ_c[side])) res ^= 1;
             break;
         }
@@ -442,12 +451,12 @@ static bool parse_fen(const std::string& fen, Pos& p) {
     }
     if (ep != "-" && ep.size() == 2) p.ep = (ep[0] - 'a') + 8 * (ep[1] - '1');
     ss >> p.half >> p.full;
-    p.key = compute_key(p);
+    compute_keys(p);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// 2. KNNUE001 Incremental int16 Perspective NNUE (with ARM NEON)
+// 2. KNNUE001 Lazy Incremental int16 NNUE + Finny Tables + ARM NEON
 // ---------------------------------------------------------------------------
 
 static constexpr int NNUE_KB = 8, NNUE_INP = 768, NNUE_HID = 512, NNUE_OB = 8;
@@ -489,8 +498,23 @@ struct alignas(32) NnueAcc {
     S16 s[2][NNUE_HID];
     int bucket[2]{};
     int mirror[2]{};
-    bool computed = false;
+    bool computed[2]{};
 };
+
+// Finny Table: cache per (perspective, bucket, mirror)
+struct alignas(32) FinnyEntry {
+    S16 s[NNUE_HID];
+    U64 bb[12]{};
+    bool valid = false;
+};
+static FinnyEntry g_finny[2][NNUE_KB][2];
+
+static void reset_finny() {
+    for (int p = 0; p < 2; p++)
+        for (int b = 0; b < NNUE_KB; b++)
+            for (int m = 0; m < 2; m++)
+                g_finny[p][b][m].valid = false;
+}
 
 static inline int nnue_bucket(int ksq_c) {
     int r = ksq_c >> 3, f = ksq_c & 7, mf = f < 4 ? f : 7 - f;
@@ -504,22 +528,16 @@ static inline int nnue_feat(int persp, int piece_idx, int sq, int mir) {
 
 static inline void vec_add(S16* __restrict dst, const S16* __restrict row) {
 #ifdef USE_NEON
-    for (int i = 0; i < NNUE_HID; i += 8) {
-        int16x8_t a = vld1q_s16(dst + i);
-        int16x8_t b = vld1q_s16(row + i);
-        vst1q_s16(dst + i, vaddq_s16(a, b));
-    }
+    for (int i = 0; i < NNUE_HID; i += 8)
+        vst1q_s16(dst + i, vaddq_s16(vld1q_s16(dst + i), vld1q_s16(row + i)));
 #else
     for (int i = 0; i < NNUE_HID; i++) dst[i] = S16(dst[i] + row[i]);
 #endif
 }
 static inline void vec_sub(S16* __restrict dst, const S16* __restrict row) {
 #ifdef USE_NEON
-    for (int i = 0; i < NNUE_HID; i += 8) {
-        int16x8_t a = vld1q_s16(dst + i);
-        int16x8_t b = vld1q_s16(row + i);
-        vst1q_s16(dst + i, vsubq_s16(a, b));
-    }
+    for (int i = 0; i < NNUE_HID; i += 8)
+        vst1q_s16(dst + i, vsubq_s16(vld1q_s16(dst + i), vld1q_s16(row + i)));
 #else
     for (int i = 0; i < NNUE_HID; i++) dst[i] = S16(dst[i] - row[i]);
 #endif
@@ -527,68 +545,146 @@ static inline void vec_sub(S16* __restrict dst, const S16* __restrict row) {
 static inline void vec_sub_add(S16* __restrict dst, const S16* __restrict src, const S16* __restrict subr, const S16* __restrict addr) {
 #ifdef USE_NEON
     for (int i = 0; i < NNUE_HID; i += 8) {
-        int16x8_t v = vld1q_s16(src + i);
-        v = vsubq_s16(v, vld1q_s16(subr + i));
-        v = vaddq_s16(v, vld1q_s16(addr + i));
-        vst1q_s16(dst + i, v);
+        int16x8_t v = vsubq_s16(vld1q_s16(src + i), vld1q_s16(subr + i));
+        vst1q_s16(dst + i, vaddq_s16(v, vld1q_s16(addr + i)));
     }
 #else
     for (int i = 0; i < NNUE_HID; i++) dst[i] = S16(src[i] - subr[i] + addr[i]);
 #endif
 }
 
-static void refresh_persp(NnueAcc& acc, const Pos& p, int persp) {
+static void refresh_persp_finny(NnueAcc& acc, const Pos& p, int persp) {
     int ksq = __builtin_ctzll(p.b[persp * 6 + 5]);
     int ksq_c = ksq ^ (persp ? 56 : 0);
-    int b = nnue_bucket(ksq_c), mir = nnue_mirror(ksq_c);
+    int b = nnue_bucket(ksq_c), mir = nnue_mirror(ksq_c), mi = mir ? 1 : 0;
     acc.bucket[persp] = b;
     acc.mirror[persp] = mir;
-    std::memcpy(acc.s[persp], g_nnue.ftB, NNUE_HID * 2);
+
+    FinnyEntry& fe = g_finny[persp][b][mi];
     const S16* wb = g_nnue.ftW + size_t(b) * NNUE_INP * NNUE_HID;
-    for (int k = 0; k < 12; k++) {
-        U64 bb = p.b[k];
-        while (bb) {
-            int s = pop_lsb(bb);
-            vec_add(acc.s[persp], wb + size_t(nnue_feat(persp, k, s, mir)) * NNUE_HID);
+
+    if (!fe.valid) {
+        std::memcpy(fe.s, g_nnue.ftB, NNUE_HID * 2);
+        for (int k = 0; k < 12; k++) {
+            U64 bb = p.b[k];
+            fe.bb[k] = bb;
+            while (bb) vec_add(fe.s, wb + size_t(nnue_feat(persp, k, pop_lsb(bb), mir)) * NNUE_HID);
+        }
+        fe.valid = true;
+    } else {
+        for (int k = 0; k < 12; k++) {
+            U64 cur = p.b[k], prev = fe.bb[k];
+            U64 rem = prev & ~cur;
+            U64 add = cur & ~prev;
+            while (rem) vec_sub(fe.s, wb + size_t(nnue_feat(persp, k, pop_lsb(rem), mir)) * NNUE_HID);
+            while (add) vec_add(fe.s, wb + size_t(nnue_feat(persp, k, pop_lsb(add), mir)) * NNUE_HID);
+            fe.bb[k] = cur;
         }
     }
-}
-static inline void refresh_acc(NnueAcc& acc, const Pos& p) {
-    refresh_persp(acc, p, 0);
-    refresh_persp(acc, p, 1);
-    acc.computed = true;
+    std::memcpy(acc.s[persp], fe.s, NNUE_HID * 2);
+    acc.computed[persp] = true;
 }
 
-static void update_acc(const NnueAcc& par, NnueAcc& ch, const Pos& p, const Pos& q, int m) {
-    int a = mv_from(m), b = mv_to(m), k = p.mb[a], v = p.mb[b], c = p.turn, base = c * 6, pr = mv_promo(m);
-    bool isEp = (k % 6 == 0 && b == p.ep && v < 0 && (a & 7) != (b & 7));
+static inline void refresh_acc(NnueAcc& acc, const Pos& p) {
+    refresh_persp_finny(acc, p, 0);
+    refresh_persp_finny(acc, p, 1);
+}
+
+// Lazy stack tracking per ply
+static constexpr int MAX_PLY = 64;
+static NnueAcc g_acc[MAX_PLY + 2];
+static Pos g_ply_pos[MAX_PLY + 2];
+static int g_ply_mv[MAX_PLY + 2];
+static bool g_ply_null[MAX_PLY + 2];
+
+static void ensure_acc(int ply) {
+    if (g_acc[ply].computed[0] && g_acc[ply].computed[1]) return;
+    if (ply <= 0) {
+        refresh_acc(g_acc[0], g_ply_pos[0]);
+        return;
+    }
+    if (!g_acc[ply - 1].computed[0] || !g_acc[ply - 1].computed[1]) {
+        // Walk up to find nearest computed ancestor
+        int top = ply - 1;
+        while (top > 0 && !(g_acc[top].computed[0] && g_acc[top].computed[1])) top--;
+        if (!(g_acc[top].computed[0] && g_acc[top].computed[1])) refresh_acc(g_acc[top], g_ply_pos[top]);
+        for (int k = top + 1; k <= ply; k++) {
+            if (g_ply_null[k]) {
+                g_acc[k] = g_acc[k - 1];
+            } else {
+                const Pos& p = g_ply_pos[k - 1];
+                const Pos& q = g_ply_pos[k];
+                int m = g_ply_mv[k];
+                int a = mv_from(m), b = mv_to(m), pc = p.mb[a], v = p.mb[b], c = p.turn, base = c * 6, pr = mv_promo(m);
+                bool isEp = (pc % 6 == 0 && b == p.ep && v < 0 && (a & 7) != (b & 7));
+                int epSq = b + (c ? 8 : -8), epP = (1 - c) * 6;
+                bool isCastle = (pc % 6 == 5 && iabs(b - a) == 2);
+                int rf = b > a ? a + 3 : a - 4, rt = b > a ? a + 1 : a - 1, rookP = base + 3;
+                int placed = pr ? (base + pr) : pc;
+                for (int persp = 0; persp < 2; persp++) {
+                    int ksq_q = __builtin_ctzll(q.b[persp * 6 + 5]);
+                    int ksq_c = ksq_q ^ (persp ? 56 : 0);
+                    int nb = nnue_bucket(ksq_c), nmir = nnue_mirror(ksq_c);
+                    if (pc == persp * 6 + 5 && (nb != g_acc[k - 1].bucket[persp] || nmir != g_acc[k - 1].mirror[persp])) {
+                        refresh_persp_finny(g_acc[k], q, persp);
+                        continue;
+                    }
+                    g_acc[k].bucket[persp] = g_acc[k - 1].bucket[persp];
+                    g_acc[k].mirror[persp] = g_acc[k - 1].mirror[persp];
+                    int mir = g_acc[k].mirror[persp];
+                    const S16* wb = g_nnue.ftW + size_t(g_acc[k].bucket[persp]) * NNUE_INP * NNUE_HID;
+                    vec_sub_add(g_acc[k].s[persp], g_acc[k - 1].s[persp],
+                                wb + size_t(nnue_feat(persp, pc, a, mir)) * NNUE_HID,
+                                wb + size_t(nnue_feat(persp, placed, b, mir)) * NNUE_HID);
+                    if (v >= 0) vec_sub(g_acc[k].s[persp], wb + size_t(nnue_feat(persp, v, b, mir)) * NNUE_HID);
+                    if (isEp) vec_sub(g_acc[k].s[persp], wb + size_t(nnue_feat(persp, epP, epSq, mir)) * NNUE_HID);
+                    if (isCastle) {
+                        vec_sub(g_acc[k].s[persp], wb + size_t(nnue_feat(persp, rookP, rf, mir)) * NNUE_HID);
+                        vec_add(g_acc[k].s[persp], wb + size_t(nnue_feat(persp, rookP, rt, mir)) * NNUE_HID);
+                    }
+                    g_acc[k].computed[persp] = true;
+                }
+            }
+        }
+        return;
+    }
+    // Single-step update from computed ply-1
+    if (g_ply_null[ply]) {
+        g_acc[ply] = g_acc[ply - 1];
+        return;
+    }
+    const Pos& p = g_ply_pos[ply - 1];
+    const Pos& q = g_ply_pos[ply];
+    int m = g_ply_mv[ply];
+    int a = mv_from(m), b = mv_to(m), pc = p.mb[a], v = p.mb[b], c = p.turn, base = c * 6, pr = mv_promo(m);
+    bool isEp = (pc % 6 == 0 && b == p.ep && v < 0 && (a & 7) != (b & 7));
     int epSq = b + (c ? 8 : -8), epP = (1 - c) * 6;
-    bool isCastle = (k % 6 == 5 && iabs(b - a) == 2);
+    bool isCastle = (pc % 6 == 5 && iabs(b - a) == 2);
     int rf = b > a ? a + 3 : a - 4, rt = b > a ? a + 1 : a - 1, rookP = base + 3;
-    int placed = pr ? (base + pr) : k;
+    int placed = pr ? (base + pr) : pc;
     for (int persp = 0; persp < 2; persp++) {
         int ksq_q = __builtin_ctzll(q.b[persp * 6 + 5]);
         int ksq_c = ksq_q ^ (persp ? 56 : 0);
         int nb = nnue_bucket(ksq_c), nmir = nnue_mirror(ksq_c);
-        if (k == persp * 6 + 5 && (nb != par.bucket[persp] || nmir != par.mirror[persp])) {
-            refresh_persp(ch, q, persp);
+        if (pc == persp * 6 + 5 && (nb != g_acc[ply - 1].bucket[persp] || nmir != g_acc[ply - 1].mirror[persp])) {
+            refresh_persp_finny(g_acc[ply], q, persp);
             continue;
         }
-        ch.bucket[persp] = par.bucket[persp];
-        ch.mirror[persp] = par.mirror[persp];
-        int mir = ch.mirror[persp];
-        const S16* wb = g_nnue.ftW + size_t(ch.bucket[persp]) * NNUE_INP * NNUE_HID;
-        const S16* subA = wb + size_t(nnue_feat(persp, k, a, mir)) * NNUE_HID;
-        const S16* addB = wb + size_t(nnue_feat(persp, placed, b, mir)) * NNUE_HID;
-        vec_sub_add(ch.s[persp], par.s[persp], subA, addB);
-        if (v >= 0) vec_sub(ch.s[persp], wb + size_t(nnue_feat(persp, v, b, mir)) * NNUE_HID);
-        if (isEp) vec_sub(ch.s[persp], wb + size_t(nnue_feat(persp, epP, epSq, mir)) * NNUE_HID);
+        g_acc[ply].bucket[persp] = g_acc[ply - 1].bucket[persp];
+        g_acc[ply].mirror[persp] = g_acc[ply - 1].mirror[persp];
+        int mir = g_acc[ply].mirror[persp];
+        const S16* wb = g_nnue.ftW + size_t(g_acc[ply].bucket[persp]) * NNUE_INP * NNUE_HID;
+        vec_sub_add(g_acc[ply].s[persp], g_acc[ply - 1].s[persp],
+                    wb + size_t(nnue_feat(persp, pc, a, mir)) * NNUE_HID,
+                    wb + size_t(nnue_feat(persp, placed, b, mir)) * NNUE_HID);
+        if (v >= 0) vec_sub(g_acc[ply].s[persp], wb + size_t(nnue_feat(persp, v, b, mir)) * NNUE_HID);
+        if (isEp) vec_sub(g_acc[ply].s[persp], wb + size_t(nnue_feat(persp, epP, epSq, mir)) * NNUE_HID);
         if (isCastle) {
-            vec_sub(ch.s[persp], wb + size_t(nnue_feat(persp, rookP, rf, mir)) * NNUE_HID);
-            vec_add(ch.s[persp], wb + size_t(nnue_feat(persp, rookP, rt, mir)) * NNUE_HID);
+            vec_sub(g_acc[ply].s[persp], wb + size_t(nnue_feat(persp, rookP, rf, mir)) * NNUE_HID);
+            vec_add(g_acc[ply].s[persp], wb + size_t(nnue_feat(persp, rookP, rt, mir)) * NNUE_HID);
         }
+        g_acc[ply].computed[persp] = true;
     }
-    ch.computed = true;
 }
 
 static inline I64 screlu_dot(const S16* __restrict a, const S16* __restrict w) {
@@ -599,7 +695,6 @@ static inline I64 screlu_dot(const S16* __restrict a, const S16* __restrict w) {
     for (int i = 0; i < NNUE_HID; i += 8) {
         int16x8_t x = vminq_s16(vmaxq_s16(vld1q_s16(a + i), vzero), vqa);
         int16x8_t wt = vld1q_s16(w + i);
-        // x in [0, 255], wt in int16 -> x*wt fits in int32 cleanly!
         int32x4_t xw_lo = vmull_s16(vget_low_s16(x), vget_low_s16(wt));
         int32x4_t xw_hi = vmull_s16(vget_high_s16(x), vget_high_s16(wt));
         int32x4_t x_lo = vmovl_s16(vget_low_s16(x));
@@ -620,23 +715,45 @@ static inline I64 screlu_dot(const S16* __restrict a, const S16* __restrict w) {
 #endif
 }
 
-static int eval_nnue(const Pos& p, const NnueAcc& acc) {
+static int eval_raw(const Pos& p, int ply) {
+    ensure_acc(ply);
     int total = popcnt(p.occ_c[0] | p.occ_c[1]);
     int ob = std::min(NNUE_OB - 1, std::max(0, (total - 2) / 4));
     const S16* ow = g_nnue.outW + size_t(ob) * NNUE_HID * 2;
-    I64 sum = g_nnue.outB[ob] + screlu_dot(acc.s[p.turn], ow) + screlu_dot(acc.s[1 - p.turn], ow + NNUE_HID);
+    I64 sum = g_nnue.outB[ob] + screlu_dot(g_acc[ply].s[p.turn], ow) + screlu_dot(g_acc[ply].s[1 - p.turn], ow + NNUE_HID);
     return int((sum * NNUE_SCALE) / (I64(NNUE_QA) * NNUE_QA * NNUE_QB));
 }
 
-static int eval_classical(const Pos& p) {
-    int v = 0;
-    for (int k = 0; k < 5; k++) v += (popcnt(p.b[p.turn * 6 + k]) - popcnt(p.b[(1 - p.turn) * 6 + k])) * MAT_VAL[k];
-    return v;
+// ---------------------------------------------------------------------------
+// 3. Correction History, Continuation History, Capture History, TT
+// ---------------------------------------------------------------------------
+
+static constexpr int CORR_SIZE = 16384;
+static constexpr int CORR_MASK = CORR_SIZE - 1;
+static int g_corr_pawn[2][CORR_SIZE];
+static int g_corr_np[2][2][CORR_SIZE]; // [stm][pieceColor][key]
+
+static inline int correct_eval(const Pos& p, int raw) {
+    int c = p.turn;
+    int corr = 0;
+    corr += g_corr_pawn[c][p.pawn_key & CORR_MASK];
+    corr += g_corr_np[c][0][p.nonpawn_key[0] & CORR_MASK] / 2;
+    corr += g_corr_np[c][1][p.nonpawn_key[1] & CORR_MASK] / 2;
+    int v = raw + corr / 256;
+    return std::max(-28000, std::min(28000, v));
 }
 
-// ---------------------------------------------------------------------------
-// 3. Search (PVS + Depth/Age TT + RFP/Razor/NMP/LMP/SEE/Countermove/LMR)
-// ---------------------------------------------------------------------------
+static inline void update_corr(const Pos& p, int depth, int diff) {
+    int c = p.turn;
+    int w = std::min(depth * depth + 2 * depth + 1, 128);
+    auto upd = [&](int& e) {
+        int val = std::max(-12000, std::min(12000, diff * 256));
+        e = (e * (256 - w) + val * w) / 256;
+    };
+    upd(g_corr_pawn[c][p.pawn_key & CORR_MASK]);
+    upd(g_corr_np[c][0][p.nonpawn_key[0] & CORR_MASK]);
+    upd(g_corr_np[c][1][p.nonpawn_key[1] & CORR_MASK]);
+}
 
 enum { TT_NONE = 0, TT_EXACT = 1, TT_ALPHA = 2, TT_BETA = 3 };
 struct TTEntry {
@@ -645,20 +762,22 @@ struct TTEntry {
     S16 score = 0;
     S16 staticEval = -32000;
     int8_t depth = -1;
-    uint8_t flag_age = 0; // low 2 bits = flag, high 6 bits = age
+    uint8_t flag_age = 0;
 };
 
 static std::vector<TTEntry> g_tt;
 static size_t g_tt_mask = 0;
 static uint8_t g_tt_age = 0;
 
-static constexpr int MAX_PLY = 64;
 static int g_killers[MAX_PLY][2];
 static int g_counter[2][64][64];
 static int g_history[2][64][64];
+static S16 g_conthist[12][64][12][64]; // 1-ply & 2-ply continuation history (~1.2 MB)
+static S16 g_caphist[12][64][6];       // capture history (~9 KB)
 static int g_lmr[64][64];
 static int g_static_hist[MAX_PLY];
-static NnueAcc g_acc[MAX_PLY + 2];
+static int g_prev_pc[MAX_PLY + 2];
+static int g_prev_to[MAX_PLY + 2];
 static U64 g_line[MAX_PLY + 2];
 static U64 g_hist_hashes[2048];
 static int g_hn = 0;
@@ -691,18 +810,35 @@ static void alloc_tt(int mb) {
 static void init_lmr() {
     for (int d = 1; d < 64; d++)
         for (int m = 1; m < 64; m++)
-            g_lmr[d][m] = std::max(0, int(0.85 + std::log(d) * std::log(m) / 2.1));
+            g_lmr[d][m] = std::max(0, int(0.8 + std::log(d) * std::log(m) / 2.2));
 }
 
 static inline int to_tt(int s, int ply) { return s > 29000 ? s + ply : (s < -29000 ? s - ply : s); }
 static inline int from_tt(int s, int ply) { return s > 29000 ? s - ply : (s < -29000 ? s + ply : s); }
 static inline bool is_cap(const Pos& p, int m) { return p.mb[mv_to(m)] >= 0 || (p.mb[mv_from(m)] % 6 == 0 && mv_to(m) == p.ep); }
+static inline int cap_pt(const Pos& p, int m) { int v = p.mb[mv_to(m)]; return v >= 0 ? (v % 6) : 0; }
 static inline bool has_non_pawn(const Pos& p, int c) { return (p.b[c * 6 + 1] | p.b[c * 6 + 2] | p.b[c * 6 + 3] | p.b[c * 6 + 4]) != 0; }
-static inline int eval_pos(const Pos& p, int ply) { return g_nnue.loaded ? eval_nnue(p, g_acc[ply]) : eval_classical(p); }
 
-static inline void hist_update(int& hs, int bonus) {
-    int clamped = std::max(-16384, std::min(16384, bonus));
-    hs += clamped - (hs * iabs(clamped)) / 16384;
+static inline void hist_upd_i32(int& hs, int bonus) {
+    int c = std::max(-16384, std::min(16384, bonus));
+    hs += c - (hs * iabs(c)) / 16384;
+}
+static inline void hist_upd_s16(S16& hs, int bonus) {
+    int v = hs;
+    int c = std::max(-16384, std::min(16384, bonus));
+    v += c - (v * iabs(c)) / 16384;
+    hs = S16(std::max(-16384, std::min(16384, v)));
+}
+
+static inline int cont_score(int ply, int pc, int to) {
+    int s = 0;
+    if (ply >= 1 && g_prev_pc[ply] >= 0) s += g_conthist[g_prev_pc[ply]][g_prev_to[ply]][pc][to];
+    if (ply >= 2 && g_prev_pc[ply - 1] >= 0) s += g_conthist[g_prev_pc[ply - 1]][g_prev_to[ply - 1]][pc][to];
+    return s;
+}
+static inline void cont_update(int ply, int pc, int to, int bonus) {
+    if (ply >= 1 && g_prev_pc[ply] >= 0) hist_upd_s16(g_conthist[g_prev_pc[ply]][g_prev_to[ply]][pc][to], bonus);
+    if (ply >= 2 && g_prev_pc[ply - 1] >= 0) hist_upd_s16(g_conthist[g_prev_pc[ply - 1]][g_prev_to[ply - 1]][pc][to], bonus / 2);
 }
 
 static inline bool check_stop() {
@@ -714,31 +850,36 @@ static inline bool check_stop() {
 
 static int move_order(const Pos& p, int m, int ttMove, int ply, int prevMove) {
     if (m == ttMove) return 2000000;
-    int a = p.mb[mv_from(m)], b = p.mb[mv_to(m)], pr = mv_promo(m);
+    int a = p.mb[mv_from(m)], t = mv_to(m), b = p.mb[t], pr = mv_promo(m);
     if (pr) return 200000 + MAT_VAL[pr] + (b >= 0 ? MAT_VAL[b % 6] : 0);
-    if (b >= 0) return 50000 + 16 * MAT_VAL[b % 6] - MAT_VAL[a % 6];
-    if (a % 6 == 0 && mv_to(m) == p.ep) return 50000 + 1500;
-    if (ply < MAX_PLY) {
-        if (m == g_killers[ply][0]) return 25000;
-        if (m == g_killers[ply][1]) return 24000;
+    if (b >= 0) {
+        int cpt = b % 6;
+        return 50000 + 16 * MAT_VAL[cpt] - MAT_VAL[a % 6] + g_caphist[a][t][cpt];
     }
-    if (prevMove && m == g_counter[p.turn][mv_from(prevMove)][mv_to(prevMove)]) return 22000;
-    return g_history[p.turn][mv_from(m)][mv_to(m)];
+    if (a % 6 == 0 && t == p.ep) return 50000 + 1500 + g_caphist[a][t][0];
+    if (ply < MAX_PLY) {
+        if (m == g_killers[ply][0]) return 32000;
+        if (m == g_killers[ply][1]) return 31000;
+    }
+    if (prevMove && m == g_counter[p.turn][mv_from(prevMove)][mv_to(prevMove)]) return 29000;
+    return g_history[p.turn][mv_from(m)][t] + cont_score(ply, a, t);
 }
 
 static int qsearch(const Pos& p, int ply, int alpha, int beta, int qd) {
     if (check_stop()) return 0;
+    if (ply >= MAX_PLY - 2) return correct_eval(p, eval_raw(p, ply));
     g_nodes++;
     if (p.half >= 100 || is_dead(p)) return 0;
+
     bool chk = in_check(p, p.turn);
     int stand = -32000;
     if (!chk) {
-        stand = eval_pos(p, ply);
-        if (ply >= MAX_PLY - 4 || qd <= 0) return stand;
+        stand = correct_eval(p, eval_raw(p, ply));
+        if (qd <= 0) return stand;
         if (stand >= beta) return stand;
         if (stand > alpha) alpha = stand;
-    } else if (ply >= MAX_PLY - 4 || qd <= 0) {
-        return eval_pos(p, ply);
+    } else if (qd <= -2) {
+        return correct_eval(p, eval_raw(p, ply));
     }
 
     int moves[256], n = gen_pseudo(p, moves, !chk);
@@ -763,7 +904,11 @@ static int qsearch(const Pos& p, int ply, int alpha, int beta, int qd) {
         if (in_check(q, p.turn)) continue;
         legalCount++;
 
-        if (g_nnue.loaded) update_acc(g_acc[ply], g_acc[ply + 1], p, q, m);
+        g_ply_pos[ply + 1] = q;
+        g_ply_mv[ply + 1] = m;
+        g_ply_null[ply + 1] = false;
+        g_acc[ply + 1].computed[0] = g_acc[ply + 1].computed[1] = false;
+
         int v = -qsearch(q, ply + 1, -beta, -alpha, qd - 1);
         if (g_stop) return 0;
         if (v > best) best = v;
@@ -777,23 +922,30 @@ static int qsearch(const Pos& p, int ply, int alpha, int beta, int qd) {
 }
 
 static inline int lmp_limit(int depth, bool improving) {
-    static const int base[6] = {0, 5, 9, 14, 21, 30};
+    static const int base[6] = {0, 6, 10, 15, 22, 32};
     if (depth >= 6) return 1000;
     return improving ? base[depth] : (base[depth] * 2 / 3 + 1);
 }
 
-static int negamax(const Pos& p, int depth, int ply, int alpha, int beta, bool allowNull, int prevMove) {
+static int negamax(const Pos& p, int depth, int ply, int alpha, int beta, bool allowNull, int prevMove, int excludedMove) {
+    if (ply >= MAX_PLY - 2) return correct_eval(p, eval_raw(p, ply));
     g_pv_len[ply] = ply;
     if (check_stop()) return 0;
+
     bool isRoot = (ply == 0);
     bool isPV = (beta - alpha > 1);
     U64 h = p.key;
 
     if (!isRoot) {
+        // Exact repetition check: g_hist_hashes[0..g_hn-2] are strictly prior to root
         int reps = 0;
-        for (int i = 0; i < g_hn; i++) if (g_hist_hashes[i] == h) reps++;
+        for (int i = 0; i < g_hn - 1; i++) if (g_hist_hashes[i] == h) reps++;
         for (int i = 0; i < ply; i++) if (g_line[i] == h) reps++;
         if (p.half >= 100 || is_dead(p) || reps >= 2) return 0;
+        // Also detect 2-fold inside current search line
+        for (int i = 0; i < ply; i++) {
+            if (g_line[i] == h && (ply - i) >= 4) return 0;
+        }
         alpha = std::max(alpha, -30000 + ply);
         beta = std::min(beta, 30000 - ply - 1);
         if (alpha >= beta) return alpha;
@@ -801,55 +953,63 @@ static int negamax(const Pos& p, int depth, int ply, int alpha, int beta, bool a
 
     bool chk = in_check(p, p.turn);
     if (chk && ply < MAX_PLY - 8) depth++;
-    if (depth <= 0) return qsearch(p, ply, alpha, beta, 8);
+    if (depth <= 0) return qsearch(p, ply, alpha, beta, 10);
 
     g_nodes++;
     g_line[ply] = h;
     int origAlpha = alpha;
 
     TTEntry& te = g_tt[h & g_tt_mask];
-    bool ttHit = (te.key == h && (te.flag_age & 3));
+    bool ttHit = (!excludedMove && te.key == h && (te.flag_age & 3));
     int ttMove = ttHit ? te.move : 0;
     int ttFlag = ttHit ? (te.flag_age & 3) : TT_NONE;
+    int ttScore = ttHit ? from_tt(te.score, ply) : 0;
+
     if (ttHit && !isRoot && !isPV && te.depth >= depth) {
-        int ts = from_tt(te.score, ply);
-        if (ttFlag == TT_EXACT) return ts;
-        if (ttFlag == TT_ALPHA && ts <= alpha) return alpha;
-        if (ttFlag == TT_BETA && ts >= beta) return beta;
+        if (ttFlag == TT_EXACT) return ttScore;
+        if (ttFlag == TT_ALPHA && ttScore <= alpha) return alpha;
+        if (ttFlag == TT_BETA && ttScore >= beta) return beta;
     }
 
+    int rawEval = -32000;
     int staticEval = -32000;
     if (!chk) {
-        staticEval = (ttHit && te.staticEval > -31000) ? te.staticEval : eval_pos(p, ply);
+        rawEval = (ttHit && te.staticEval > -31000) ? te.staticEval : eval_raw(p, ply);
+        staticEval = correct_eval(p, rawEval);
     }
     g_static_hist[ply] = staticEval;
     bool improving = (!chk && ply >= 2 && g_static_hist[ply - 2] > -31000 && staticEval > g_static_hist[ply - 2]);
 
-    // Internal Iterative Reduction (IIR)
-    if (depth >= 4 && !ttMove && !chk) depth--;
+    // IIR
+    if (depth >= 4 && !ttMove && !chk && !excludedMove) depth--;
 
-    // Reverse Futility Pruning (RFP) up to depth 7
-    if (!isRoot && !isPV && !chk && depth <= 7 && beta < 29000 && alpha > -29000) {
+    // RFP (uses CorrHist-adjusted staticEval!)
+    if (!isRoot && !isPV && !chk && !excludedMove && depth <= 7 && beta < 29000 && alpha > -29000) {
         int margin = (improving ? 65 : 95) * depth;
         if (staticEval - margin >= beta) return staticEval;
     }
 
-    // Razoring at low depth
-    if (!isRoot && !isPV && !chk && depth <= 2 && beta < 29000 && alpha > -29000) {
+    // Razoring
+    if (!isRoot && !isPV && !chk && !excludedMove && depth <= 2 && beta < 29000 && alpha > -29000) {
         if (staticEval + 240 * depth < alpha) {
-            int rv = qsearch(p, ply, alpha, beta, 6);
+            int rv = qsearch(p, ply, alpha, beta, 8);
             if (g_stop) return 0;
             if (rv < beta) return rv;
         }
     }
 
-    // Null-Move Pruning (NMP) with eval-scaled reduction
-    if (!isRoot && !isPV && allowNull && !chk && depth >= 3 && staticEval >= beta && has_non_pawn(p, p.turn) && ply < MAX_PLY - 6) {
+    // Null-Move Pruning (NMP)
+    if (!isRoot && !isPV && !excludedMove && allowNull && !chk && depth >= 3 && staticEval >= beta && has_non_pawn(p, p.turn) && ply < MAX_PLY - 6) {
         int R = 3 + depth / 5 + std::min(3, (staticEval - beta) / 200);
         Pos np;
         play_null(p, np);
-        if (g_nnue.loaded) g_acc[ply + 1] = g_acc[ply];
-        int v = -negamax(np, depth - 1 - R, ply + 1, -beta, -beta + 1, false, 0);
+        g_ply_pos[ply + 1] = np;
+        g_ply_mv[ply + 1] = 0;
+        g_ply_null[ply + 1] = true;
+        g_acc[ply + 1].computed[0] = g_acc[ply + 1].computed[1] = false;
+        g_prev_pc[ply + 1] = -1;
+        g_prev_to[ply + 1] = 0;
+        int v = -negamax(np, depth - 1 - R, ply + 1, -beta, -beta + 1, false, 0, 0);
         if (g_stop) return 0;
         if (v >= beta && v < 29000) return beta;
     }
@@ -861,54 +1021,84 @@ static int negamax(const Pos& p, int depth, int ply, int alpha, int beta, bool a
     int best = -32000, bestM = 0;
     int legalCount = 0;
     int quietsTried[64], nQuiets = 0;
+    int capsTried[32], nCaps = 0;
     Pos q;
 
     for (int i = 0; i < n; i++) {
         int j = i; for (int z = i + 1; z < n; z++) if (scores[z] > scores[j]) j = z;
         int m = moves[j]; moves[j] = moves[i]; scores[j] = scores[i];
 
+        if (m == excludedMove) continue;
+
         bool cap = is_cap(p, m);
         int pr = mv_promo(m);
         bool quiet = !cap && !pr;
+        int pc = p.mb[mv_from(m)];
+        int t = mv_to(m);
 
-        // Pre-move pruning (NO play_move, NO NNUE update!)
-        if (!isRoot && !isPV && !chk && legalCount > 0 && best > -29000) {
-            if (quiet) {
-                if (depth <= 5 && legalCount >= lmp_limit(depth, improving)) continue;
-                if (depth <= 5 && staticEval + 100 + 110 * depth <= alpha) continue;
-            } else if (depth <= 4 && !pr) {
-                if (!see_ge(p, m, -80 * depth)) continue;
-            }
+        // Pre-move bad capture SEE pruning (captures cannot give check if pruned rarely, still safe check below)
+        if (!isRoot && !isPV && !chk && legalCount > 0 && best > -29000 && cap && !pr && depth <= 4) {
+            if (!see_ge(p, m, -80 * depth)) continue;
         }
 
         play_move(p, q, m);
         if (in_check(q, p.turn)) continue;
 
-        legalCount++;
-        if (bestM == 0) bestM = m;
         bool givesChk = in_check(q, q.turn);
 
-        // Lazy NNUE update (only for moves we actually search!)
-        if (g_nnue.loaded) update_acc(g_acc[ply], g_acc[ply + 1], p, q, m);
+        // P0 Fix: LMP & Futility Pruning AFTER checking givesChk (never prune checks!), BEFORE NNUE update!
+        if (!isRoot && !isPV && !chk && !givesChk && legalCount > 0 && best > -29000 && quiet) {
+            if (depth <= 5 && legalCount >= lmp_limit(depth, improving)) continue;
+            if (depth <= 5 && staticEval + 100 + 110 * depth <= alpha) continue;
+        }
 
+        legalCount++;
+        if (bestM == 0) bestM = m;
+
+        // Singular Extensions (SE) + Double / Multi-Cut / Negative Extension
+        int ext = 0;
+        if (!isRoot && !excludedMove && m == ttMove && depth >= 7 && !chk &&
+            te.depth >= depth - 3 && ttFlag != TT_ALPHA && iabs(ttScore) < 28000 && ply < MAX_PLY - 10) {
+            int sBeta = ttScore - 2 * depth;
+            int sDepth = (depth - 1) / 2;
+            int sv = negamax(p, sDepth, ply, sBeta - 1, sBeta, false, prevMove, ttMove);
+            if (g_stop) return 0;
+            if (sv < sBeta) {
+                ext = (!isPV && sv < sBeta - 25) ? 2 : 1;
+            } else if (sBeta >= beta) {
+                return sBeta; // Multi-Cut
+            } else if (ttScore >= beta) {
+                ext = -1;     // Negative extension
+            }
+        }
+
+        // Lazy NNUE mark (NO accumulator work performed here!)
+        g_ply_pos[ply + 1] = q;
+        g_ply_mv[ply + 1] = m;
+        g_ply_null[ply + 1] = false;
+        g_acc[ply + 1].computed[0] = g_acc[ply + 1].computed[1] = false;
+        g_prev_pc[ply + 1] = pc;
+        g_prev_to[ply + 1] = t;
+
+        int newDepth = depth - 1 + ext;
         int v;
         if (legalCount == 1) {
-            v = -negamax(q, depth - 1, ply + 1, -beta, -alpha, true, m);
+            v = -negamax(q, newDepth, ply + 1, -beta, -alpha, true, m, 0);
         } else {
             int red = 0;
             if (depth >= 3 && legalCount >= 3 && quiet && !chk && !givesChk) {
                 red = g_lmr[std::min(63, depth)][std::min(63, legalCount)];
                 if (isPV) red = std::max(0, red - 1);
                 if (!improving) red++;
-                int hs = g_history[p.turn][mv_from(m)][mv_to(m)];
-                red -= hs / 5000;
-                red = std::min(depth - 2, std::max(0, red));
+                int htot = g_history[p.turn][mv_from(m)][t] + cont_score(ply, pc, t);
+                red -= htot / 5000;
+                red = std::min(newDepth - 1, std::max(0, red));
             }
-            v = -negamax(q, depth - 1 - red, ply + 1, -alpha - 1, -alpha, true, m);
+            v = -negamax(q, newDepth - red, ply + 1, -alpha - 1, -alpha, true, m, 0);
             if (!g_stop && v > alpha && red > 0)
-                v = -negamax(q, depth - 1, ply + 1, -alpha - 1, -alpha, true, m);
+                v = -negamax(q, newDepth, ply + 1, -alpha - 1, -alpha, true, m, 0);
             if (!g_stop && v > alpha && v < beta)
-                v = -negamax(q, depth - 1, ply + 1, -beta, -alpha, true, m);
+                v = -negamax(q, newDepth, ply + 1, -beta, -alpha, true, m, 0);
         }
 
         if (g_stop) return 0;
@@ -921,14 +1111,23 @@ static int negamax(const Pos& p, int depth, int ply, int alpha, int beta, bool a
                 for (int next = ply + 1; next < g_pv_len[ply + 1]; next++) g_pv[ply][next] = g_pv[ply + 1][next];
                 g_pv_len[ply] = g_pv_len[ply + 1];
                 if (alpha >= beta) {
-                    if (quiet && ply < MAX_PLY) {
+                    int bonus = depth * depth * 12;
+                    if (quiet) {
                         if (g_killers[ply][0] != m) { g_killers[ply][1] = g_killers[ply][0]; g_killers[ply][0] = m; }
                         if (prevMove) g_counter[p.turn][mv_from(prevMove)][mv_to(prevMove)] = m;
-                        int bonus = depth * depth * 12;
-                        hist_update(g_history[p.turn][mv_from(m)][mv_to(m)], bonus);
+                        hist_upd_i32(g_history[p.turn][mv_from(m)][t], bonus);
+                        cont_update(ply, pc, t, bonus);
                         for (int qi = 0; qi < nQuiets; qi++) {
                             int qm = quietsTried[qi];
-                            hist_update(g_history[p.turn][mv_from(qm)][mv_to(qm)], -bonus / 2);
+                            int qpc = p.mb[mv_from(qm)], qt = mv_to(qm);
+                            hist_upd_i32(g_history[p.turn][mv_from(qm)][qt], -bonus / 2);
+                            cont_update(ply, qpc, qt, -bonus / 2);
+                        }
+                    } else if (cap && !pr) {
+                        hist_upd_s16(g_caphist[pc][t][cap_pt(p, m)], bonus);
+                        for (int ci = 0; ci < nCaps; ci++) {
+                            int cm = capsTried[ci];
+                            hist_upd_s16(g_caphist[p.mb[mv_from(cm)]][mv_to(cm)][cap_pt(p, cm)], -bonus / 2);
                         }
                     }
                     break;
@@ -936,19 +1135,27 @@ static int negamax(const Pos& p, int depth, int ply, int alpha, int beta, bool a
             }
         }
         if (quiet && nQuiets < 64) quietsTried[nQuiets++] = m;
+        else if (cap && !pr && nCaps < 32) capsTried[nCaps++] = m;
     }
 
-    if (legalCount == 0) return chk ? -30000 + ply : 0;
+    if (legalCount == 0) return chk ? -30000 + ply : (excludedMove ? alpha : 0);
 
-    uint8_t flag = uint8_t(best <= origAlpha ? TT_ALPHA : best >= beta ? TT_BETA : TT_EXACT);
-    uint8_t oldAge = te.flag_age >> 2;
-    if (!ttHit || te.key != h || oldAge != g_tt_age || depth >= te.depth || flag == TT_EXACT) {
-        te.key = h;
-        te.move = bestM;
-        te.depth = int8_t(depth);
-        te.score = S16(to_tt(best, ply));
-        te.staticEval = chk ? S16(-32000) : S16(staticEval);
-        te.flag_age = uint8_t((g_tt_age << 2) | flag);
+    if (!excludedMove) {
+        uint8_t flag = uint8_t(best <= origAlpha ? TT_ALPHA : best >= beta ? TT_BETA : TT_EXACT);
+        uint8_t oldAge = te.flag_age >> 2;
+        if (!ttHit || te.key != h || oldAge != g_tt_age || depth >= te.depth || flag == TT_EXACT) {
+            te.key = h;
+            te.move = bestM;
+            te.depth = int8_t(depth);
+            te.score = S16(to_tt(best, ply));
+            te.staticEval = chk ? S16(-32000) : S16(rawEval);
+            te.flag_age = uint8_t((g_tt_age << 2) | flag);
+        }
+        if (!chk && iabs(best) < 28000 && (!bestM || !is_cap(p, bestM))) {
+            if ((flag == TT_EXACT) || (flag == TT_BETA && best > staticEval) || (flag == TT_ALPHA && best < staticEval)) {
+                update_corr(p, depth, best - rawEval);
+            }
+        }
     }
     return best;
 }
@@ -979,10 +1186,17 @@ static U64 perft(const Pos& p, int depth) {
 }
 
 static void go_search(int maxDepth, int movetimeMs, int64_t nodeLimit) {
+    if (!g_nnue.loaded) {
+        std::cout << "info string ERROR: NNUE not loaded: " << g_eval_file << std::endl;
+        std::cout << "bestmove 0000" << std::endl;
+        return;
+    }
     g_nodes = 0;
     g_stop = false;
     g_tt_age = uint8_t((g_tt_age + 1) & 63);
     std::memset(g_killers, 0, sizeof(g_killers));
+    std::memset(g_prev_pc, -1, sizeof(g_prev_pc));
+    std::memset(g_prev_to, 0, sizeof(g_prev_to));
     for (int c = 0; c < 2; c++)
         for (int a = 0; a < 64; a++)
             for (int b = 0; b < 64; b++)
@@ -1002,7 +1216,10 @@ static void go_search(int maxDepth, int movetimeMs, int64_t nodeLimit) {
         g_use_time = false;
     }
 
-    if (g_nnue.loaded) refresh_acc(g_acc[0], g_game);
+    g_ply_pos[0] = g_game;
+    g_ply_mv[0] = 0;
+    g_ply_null[0] = false;
+    refresh_acc(g_acc[0], g_game);
 
     int legal[256], nLegal = gen_legal(g_game, legal);
     int bestMove = nLegal ? legal[0] : 0;
@@ -1015,7 +1232,7 @@ static void go_search(int maxDepth, int movetimeMs, int64_t nodeLimit) {
     }
 
     for (int d = 1; d <= std::min(maxDepth, MAX_PLY - 4); d++) {
-        int delta = 35;
+        int delta = 30;
         int alpha = -32000, beta = 32000;
         if (d >= 5 && bestScore > -28000 && bestScore < 28000) {
             alpha = std::max(-32000, bestScore - delta);
@@ -1023,7 +1240,7 @@ static void go_search(int maxDepth, int movetimeMs, int64_t nodeLimit) {
         }
         int score;
         while (true) {
-            score = negamax(g_game, d, 0, alpha, beta, true, 0);
+            score = negamax(g_game, d, 0, alpha, beta, true, 0, 0);
             if (g_stop) break;
             if (score <= alpha) { alpha = std::max(-32000, alpha - delta); delta *= 2; }
             else if (score >= beta) { beta = std::min(32000, beta + delta); delta *= 2; }
@@ -1047,16 +1264,30 @@ static void go_search(int maxDepth, int movetimeMs, int64_t nodeLimit) {
     std::cout << "bestmove " << mv_uci(bestMove) << std::endl;
 }
 
+static void reset_search_tables() {
+    std::fill(g_tt.begin(), g_tt.end(), TTEntry{});
+    std::memset(g_history, 0, sizeof(g_history));
+    std::memset(g_counter, 0, sizeof(g_counter));
+    std::memset(g_conthist, 0, sizeof(g_conthist));
+    std::memset(g_caphist, 0, sizeof(g_caphist));
+    std::memset(g_corr_pawn, 0, sizeof(g_corr_pawn));
+    std::memset(g_corr_np, 0, sizeof(g_corr_np));
+    reset_finny();
+}
+
 int main(int argc, char** argv) {
     init_tables();
     init_lmr();
     alloc_tt(g_hash_mb);
+    reset_search_tables();
     parse_fen(START_FEN, g_game);
     g_hist_hashes[0] = g_game.key;
     g_hn = 1;
 
     if (argc >= 2) g_eval_file = argv[1];
-    g_nnue.load(g_eval_file);
+    if (!g_nnue.load(g_eval_file)) {
+        std::cerr << "WARNING: NNUE file not loaded at startup: " << g_eval_file << std::endl;
+    }
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -1066,7 +1297,7 @@ int main(int argc, char** argv) {
         ss >> cmd;
 
         if (cmd == "uci") {
-            std::cout << "id name Knight-NNUE 3.0\n";
+            std::cout << "id name Knight-NNUE 4.0\n";
             std::cout << "id author Daffaadityp\n";
             std::cout << "option name Hash type spin default 64 min 4 max 512\n";
             std::cout << "option name EvalFile type string default knight-nnue.bin\n";
@@ -1074,7 +1305,9 @@ int main(int argc, char** argv) {
             std::cout << "option name UCI_Elo type spin default 2200 min 1000 max 2800\n";
             std::cout << "uciok" << std::endl;
         } else if (cmd == "isready") {
-            if (!g_nnue.loaded) g_nnue.load(g_eval_file);
+            if (!g_nnue.loaded && !g_nnue.load(g_eval_file)) {
+                std::cout << "info string ERROR: failed to load NNUE " << g_eval_file << std::endl;
+            }
             std::cout << "readyok" << std::endl;
         } else if (cmd == "setoption") {
             std::string tok, name, val;
@@ -1086,16 +1319,14 @@ int main(int argc, char** argv) {
             std::getline(ss, val);
             if (!val.empty() && val[0] == ' ') val.erase(0, 1);
             if (name == "Hash") { g_hash_mb = std::stoi(val); alloc_tt(g_hash_mb); }
-            else if (name == "EvalFile") { g_eval_file = val; g_nnue.load(g_eval_file); }
+            else if (name == "EvalFile") { g_eval_file = val; g_nnue.load(g_eval_file); reset_finny(); }
             else if (name == "UCI_LimitStrength") { g_limit_strength = (val == "true" || val == "1"); }
             else if (name == "UCI_Elo") { g_uci_elo = std::max(1000, std::min(2800, std::stoi(val))); }
         } else if (cmd == "ucinewgame") {
             parse_fen(START_FEN, g_game);
             g_hist_hashes[0] = g_game.key;
             g_hn = 1;
-            std::fill(g_tt.begin(), g_tt.end(), TTEntry{});
-            std::memset(g_history, 0, sizeof(g_history));
-            std::memset(g_counter, 0, sizeof(g_counter));
+            reset_search_tables();
         } else if (cmd == "position") {
             std::string kind;
             ss >> kind;

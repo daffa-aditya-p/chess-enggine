@@ -248,6 +248,10 @@ static int knightNodes=0, knightBestMove=0, knightBestCp=0, knightDepthDone=0, k
 static bool knightAborted=false;
 static U knightLine[K_MAXPLY+2];
 static int knightStaticHist[K_MAXPLY+2];
+static int kCorr[2][4096];
+static inline int kCorrIdx(const Pos& p){U h=mix(p.b[0]+0x9e3779b97f4a7c15ULL)^mix(p.b[6]+0xbf58476d1ce4e5b9ULL);return (int)(h&4095);}
+static inline int kEvalCorr(const Pos& p,int raw){int v=raw+kCorr[p.turn][kCorrIdx(p)]/256;return v>28000?28000:(v<-28000?-28000:v);}
+static inline void kCorrUpdate(const Pos& p,int depth,int diff){int idx=kCorrIdx(p);int w=depth*depth+2*depth+1;if(w>128)w=128;int val=diff*256;if(val>12000)val=12000;if(val<-12000)val=-12000;int& e=kCorr[p.turn][idx];e=(e*(256-w)+val*w)/256;}
 static unsigned char knightLmr[64][64];
 static bool knightLmrInit=false;
 static int kIlog2(int x){int r=0;while(x>>=1)r++;return r;}
@@ -278,8 +282,8 @@ static int kQSearch(const Pos& p,int ply,int alpha,int beta,int qd){
  bool chk=check(p,p.turn);
  if(!n)return chk?-30000+ply:0;
  if(p.half>=100||dead(p))return 0;
- int stand=nnueLoaded?nnueEvalAcc(p,knightAccStack[ply]):staticEval(p);
- if(ply>=K_MAXPLY-1||qd<=0)return stand;
+ int stand=kEvalCorr(p,nnueLoaded?nnueEvalAcc(p,knightAccStack[ply]):staticEval(p));
+ if(ply>=K_MAXPLY-2||qd<=0)return stand;
  if(!chk){
   if(stand>=beta)return stand;
   if(stand>alpha)alpha=stand;
@@ -315,11 +319,13 @@ static int kQSearch(const Pos& p,int ply,int alpha,int beta,int qd){
 
 static int kSearch(const Pos& p,int depth,int ply,int alpha,int beta,bool allowNull){
  if(--knightBudgetLeft<=0){knightAborted=true;return 0;}
+ if(ply>=K_MAXPLY-2)return kEvalCorr(p,nnueLoaded?nnueEvalAcc(p,knightAccStack[ply]):staticEval(p));
  bool isRoot=(ply==0);
  bool isPV=(beta-alpha>1);
  if(!isRoot){
   U h=hash(p);
-  int reps=repetitions(p);
+  int reps=0;
+  for(int i=0;i<hn-1;i++)if(history[i]==h)reps++;
   for(int i=0;i<ply;i++)if(knightLine[i]==h)reps++;
   if(p.half>=100||dead(p)||reps>=2)return 0;
   // Mate distance pruning
@@ -328,8 +334,8 @@ static int kSearch(const Pos& p,int depth,int ply,int alpha,int beta,bool allowN
   if(alpha>=beta)return alpha;
  }
  bool chk=check(p,p.turn);
- if(chk&&ply<K_MAXPLY-4)depth++; // Check extension!
- if(depth<=0)return kQSearch(p,ply,alpha,beta,7);
+ if(chk&&ply<K_MAXPLY-6)depth++; // Check extension!
+ if(depth<=0)return kQSearch(p,ply,alpha,beta,9);
 
  knightNodes++;
  U h=hash(p);
@@ -348,7 +354,8 @@ static int kSearch(const Pos& p,int depth,int ply,int alpha,int beta,bool allowN
   }
  }
 
- static int staticVal=nnueLoaded?nnueEvalAcc(p,knightAccStack[ply]):staticEval(p);
+ static int rawVal=nnueLoaded?nnueEvalAcc(p,knightAccStack[ply]):staticEval(p);
+ int staticVal=kEvalCorr(p,rawVal);
  knightStaticHist[ply]=staticVal;
  bool improving=(!chk&&ply>=2&&staticVal>knightStaticHist[ply-2]);
 
@@ -397,8 +404,11 @@ static int kSearch(const Pos& p,int depth,int ply,int alpha,int beta,bool allowN
   if(!bestM)bestM=m;
   bool isQuiet=!capture(p,m)&&!promo(m);
 
-  // Pre-move LMP & Futility Pruning (BEFORE play() and nnueUpdate()!)
-  if(!isRoot&&!isPV&&!chk&&i>0&&isQuiet&&best>-29000){
+  Pos q=play(p,m);
+  bool givesChk=check(q,q.turn);
+
+  // Pre-move LMP & Futility Pruning AFTER givesChk guard, BEFORE nnueUpdate()!
+  if(!isRoot&&!isPV&&!chk&&!givesChk&&i>0&&isQuiet&&best>-29000){
    if(depth<=5){
     int lim=improving?kLmpBase[depth]:(kLmpBase[depth]*2/3+1);
     if(i>=lim)continue;
@@ -406,8 +416,6 @@ static int kSearch(const Pos& p,int depth,int ply,int alpha,int beta,bool allowN
    }
   }
 
-  Pos q=play(p,m);
-  bool givesChk=check(q,q.turn);
   if(nnueLoaded)nnueUpdate(knightAccStack[ply],knightAccStack[ply+1],p,q,m);
 
   int v;
@@ -465,11 +473,16 @@ static int kSearch(const Pos& p,int depth,int ply,int alpha,int beta,bool allowN
   te.score=scoreToTT(best,ply);
   te.flag=nflag;
  }
+ if(!chk&&best>-28000&&best<28000&&(!bestM||!capture(p,bestM))){
+  if(nflag==TT_EXACT||(nflag==TT_BETA&&best>staticVal)||(nflag==TT_ALPHA&&best<staticVal)){
+   kCorrUpdate(p,depth,best-rawVal);
+  }
+ }
  if(isRoot){if(bestM){knightBestMove=bestM;knightBestCp=best;}}
  return best;
 }
 
-void knight_tt_clear(){memset(ttTable,0,sizeof(ttTable));memset(knightHist,0,sizeof(knightHist));}
+void knight_tt_clear(){memset(ttTable,0,sizeof(ttTable));memset(knightHist,0,sizeof(knightHist));memset(kCorr,0,sizeof(kCorr));}
 void knight_prepare(){initKnightLmr();if(hn<=1)knight_tt_clear();bool old=guard;guard=true;setupRoot();guard=old;auditReset();knightNodes=0;knightDepthDone=0;knightBestMove=rootN?rootMoves[0]:0;knightBestCp=0;memset(knightKillers,0,sizeof(knightKillers));for(int c=0;c<2;c++)for(int a=0;a<64;a++)for(int b=0;b<64;b++)knightHist[c][a][b]>>=1;if(nnueLoaded)nnueRefresh(knightAccStack[0],game);}
 int knight_iter_depth(int depth,int budget){
  if(forcedMove||!rootN||depth<1||depth>K_MAXPLY-6)return 0;

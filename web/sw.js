@@ -1,4 +1,4 @@
-const CACHE = 'pawn-turbo-sentinel-v27';
+const CACHE = 'pawn-turbo-sentinel-v28';
 const CORE = [
   './',
   './index.html',
