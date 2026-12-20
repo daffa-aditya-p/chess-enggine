@@ -1,0 +1,9 @@
+{
+  "project": "knight-nnue-2.0",
+  "architecture": "(8x768->512)x2 -> 1x8 SCReLU",
+  "weight_decay": 0.0002,
+  "depth_weighting": true,
+  "ema_decay": 0.9985,
+  "selfplay_stage2": true,
+  "bin_format": "KNNUE001"
+}

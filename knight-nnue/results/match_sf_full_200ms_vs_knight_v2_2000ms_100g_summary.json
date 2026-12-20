@@ -1,0 +1,29 @@
+{
+  "match": "Stockfish 19 Full Strength (200ms) vs Knight-NNUE v2.0 (2000ms)",
+  "sf_movetime_ms": 200,
+  "knight_movetime_ms": 2000,
+  "workers": 8,
+  "games": 100,
+  "knight_wins": 0,
+  "draws": 0,
+  "knight_losses": 100,
+  "knight_score_pct": 0.0,
+  "knight_as_white": {
+    "W": 0,
+    "D": 0,
+    "L": 50
+  },
+  "knight_as_black": {
+    "W": 0,
+    "D": 0,
+    "L": 50
+  },
+  "estimated_elo_diff_vs_sf": null,
+  "avg_depth_knight": 10.72,
+  "avg_depth_sf": 22.62,
+  "avg_plies_played": 118.04,
+  "reasons": {
+    "checkmate": 100
+  },
+  "total_game_time_s": 12574.1
+}

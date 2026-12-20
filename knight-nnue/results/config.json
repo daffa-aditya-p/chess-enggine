@@ -1,0 +1,19 @@
+{
+  "project": "knight-nnue-1.0",
+  "architecture": "(8x768->512)x2 -> 1x8 SCReLU",
+  "trainable_parameters": 3154440,
+  "quantization": {
+    "qa": 255,
+    "qb": 64,
+    "scale": 400,
+    "max_weight_abs": 1.98
+  },
+  "train_samples": 14980499,
+  "train_shards": 200,
+  "batch_size": 8192,
+  "steps_completed": 14624,
+  "avg_sps": 327203.8,
+  "elapsed_minutes": 12.77,
+  "bin_format": "KNNUE001",
+  "bin_size_mb": 6.017
+}

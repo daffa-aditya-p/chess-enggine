@@ -1,0 +1,26 @@
+{
+  "completed_utc": "2026-12-20T07:46:37.607672+00:00",
+  "trainable_parameters": 3154440,
+  "train_samples": 14980499,
+  "steps_completed": 14624,
+  "avg_sps": 327203.8,
+  "validation": {
+    "samples": 262723,
+    "wdl_mse": 0.015754,
+    "mae_cp_abs_le_1000": 136.22,
+    "sign_acc_abs_ge_150cp": 0.89315
+  },
+  "test": {
+    "samples": 262164,
+    "wdl_mse": 0.015786,
+    "mae_cp_abs_le_1000": 136.13,
+    "sign_acc_abs_ge_150cp": 0.89392
+  },
+  "quantized_bin_parity": {
+    "parity_samples": 256,
+    "mae_cp": 5.31,
+    "max_err_cp": 19.002,
+    "correlation": 0.999948
+  },
+  "bin_size_mb": 6.017
+}

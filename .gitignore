@@ -1,0 +1,6 @@
+node_modules/
+__pycache__/
+*.pyc
+*.tmp
+benchmark_history.json
+.DS_Store

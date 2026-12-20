@@ -1,0 +1,31 @@
+{
+  "version": "2.0",
+  "completed_utc": "2026-12-20T09:30:41.711001+00:00",
+  "trainable_parameters": 3154440,
+  "train_samples_stage1": 25687201,
+  "selfplay_positions_stage2": 2363,
+  "stage2_accepted": true,
+  "best_stage1_source": "raw",
+  "steps_completed": 18810,
+  "avg_sps": 318249.3,
+  "elapsed_minutes": 28.67,
+  "validation": {
+    "samples": 262723,
+    "wdl_mse": 0.013621,
+    "mae_cp_abs_le_1000": 128.9,
+    "sign_acc_abs_ge_150cp": 0.9091
+  },
+  "test": {
+    "samples": 262164,
+    "wdl_mse": 0.01347,
+    "mae_cp_abs_le_1000": 128.51,
+    "sign_acc_abs_ge_150cp": 0.90902
+  },
+  "quantized_bin_parity": {
+    "parity_samples": 256,
+    "mae_cp": 5.586,
+    "max_err_cp": 22.111,
+    "correlation": 0.999948
+  },
+  "bin_size_mb": 6.017
+}

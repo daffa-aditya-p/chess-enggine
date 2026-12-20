@@ -1,0 +1,1 @@
+{"name":"pawn-turbo","private":true,"version":"1.2.0","scripts":{"vendor":"node vendor.mjs","test":"node test.mjs && node test-boost.mjs && node test-worker.mjs && node test-sentinel.mjs"},"dependencies":{"onnxruntime-web":"1.20.1"}}
